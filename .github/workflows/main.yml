@@ -43,7 +43,7 @@ on:
       min_free_gb:
         description: "Ruang disk bebas minimum (GB) di workdir; job berhenti kalau kurang"
         type: string
-        default: "300"
+        default: "40"
 
 concurrency:
   group: rom-${{ inputs.project }}
