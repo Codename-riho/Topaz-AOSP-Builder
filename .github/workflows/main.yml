@@ -1,0 +1,245 @@
+name: "🏗️ Build ROM (topaz/tapas)"
+
+# Versi workflow dari build_roms.sh (menu interaktif -> input workflow_dispatch).
+#
+# PENTING - sumber daya: build AOSP penuh butuh sekitar 300 GB+ ruang disk dan RAM besar.
+# Runner GitHub standar (ubuntu-24.04, ~14-75 GB bebas, batas 6 jam) TIDAK cukup.
+# Pakai self-hosted runner atau larger runner, lalu isi input "runner" dengan labelnya.
+# Pengecekan disk di awal akan menghentikan job lebih cepat kalau ruangnya kurang,
+# supaya tidak membuang berjam-jam.
+
+on:
+  workflow_dispatch:
+    inputs:
+      project:
+        description: "ROM yang dibuild"
+        type: choice
+        default: "axion"
+        options:
+          - axion
+          - lunaris
+          - evolution
+          - infinity
+          - mist
+      mode:
+        description: "sync + build = jalur lengkap (menu 1-5). build only = menu 6 (Restart), butuh source dari run sebelumnya di runner yang sama"
+        type: choice
+        default: "sync + build"
+        options:
+          - "sync + build"
+          - "build only (restart)"
+      runner:
+        description: "Label runner (self-hosted / larger runner). Satu label saja."
+        type: string
+        default: "ubuntu-24.04"
+      manifest_repo:
+        description: "Repo local manifest (owner/nama)"
+        type: string
+        default: "Rexons-AOSP-Projects/topaz_manifest"
+      workdir:
+        description: "Direktori kerja (source ROM disimpan di <workdir>/<project>)"
+        type: string
+        default: "/mnt/rom"
+      min_free_gb:
+        description: "Ruang disk bebas minimum (GB) di workdir; job berhenti kalau kurang"
+        type: string
+        default: "300"
+
+concurrency:
+  group: rom-${{ inputs.project }}
+  cancel-in-progress: false
+
+jobs:
+  build-rom:
+    name: "🏗️ ${{ inputs.project }} (${{ inputs.mode }})"
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 360
+    env:
+      PROJECT_CHOICE: ${{ inputs.project }}
+      MODE: ${{ inputs.mode }}
+      MANIFEST_REPO: ${{ inputs.manifest_repo }}
+      ROM_BASE: ${{ inputs.workdir }}
+      MIN_FREE_GB: ${{ inputs.min_free_gb }}
+    steps:
+      - name: "🧭 Tentukan project (setara set_project_env)"
+        run: |
+          case "$PROJECT_CHOICE" in
+            axion)
+              MANIFEST_BRANCH="axion"
+              REPO_INIT='repo init -u https://github.com/AxionAOSP/android.git -b lineage-23.2 --git-lfs'
+              BUILD_CMD='. build/envsetup.sh && axion tapas userdebug core && ax -br -j$(nproc --all)'
+              ;;
+            lunaris)
+              MANIFEST_BRANCH="lunaris"
+              REPO_INIT='repo init -u https://github.com/Lunaris-AOSP/android -b 16.2 --git-lfs'
+              BUILD_CMD='. build/envsetup.sh && lunch lineage_tapas-bp4a-user && m bacon -j$(nproc --all)'
+              ;;
+            evolution)
+              MANIFEST_BRANCH="evolution"
+              REPO_INIT='repo init -u https://github.com/Evolution-X/manifest -b bq2 --git-lfs'
+              BUILD_CMD='. build/envsetup.sh && lunch lineage_tapas-bp4a-userdebug && m evolution -j$(nproc --all)'
+              ;;
+            infinity)
+              MANIFEST_BRANCH="infinity"
+              REPO_INIT='repo init --no-repo-verify --git-lfs -u https://github.com/ProjectInfinity-X/manifest -b 16 -g default,-mips,-darwin,-notdefault'
+              BUILD_CMD='. build/envsetup.sh && lunch infinity_tapas-userdebug && m bacon -j$(nproc --all)'
+              ;;
+            mist)
+              MANIFEST_BRANCH="mist"
+              REPO_INIT='repo init -u https://github.com/Project-Mist-OS/manifest -b 16.2 --git-lfs'
+              BUILD_CMD='. build/envsetup.sh && mistify tapas userdebug && mist b'
+              ;;
+            *)
+              echo "::error::Project tidak dikenal: $PROJECT_CHOICE"; exit 1 ;;
+          esac
+
+          {
+            echo "PROJECT=$PROJECT_CHOICE"
+            echo "MANIFEST_BRANCH=$MANIFEST_BRANCH"
+            echo "REPO_INIT=$REPO_INIT"
+            echo "BUILD_CMD=$BUILD_CMD"
+            echo "ROM_DIR=$ROM_BASE/$PROJECT_CHOICE"
+          } >> "$GITHUB_ENV"
+          echo "📌 $PROJECT_CHOICE | branch manifest: $MANIFEST_BRANCH"
+
+      - name: "💽 Cek ruang disk"
+        run: |
+          sudo mkdir -p "$ROM_BASE"
+          sudo chown "$(id -u):$(id -g)" "$ROM_BASE"
+          df -h "$ROM_BASE"
+          FREE_GB=$(df --output=avail -BG "$ROM_BASE" | tail -n1 | tr -dc '0-9')
+          echo "Ruang bebas: ${FREE_GB} GB (minimum ${MIN_FREE_GB} GB), RAM: $(free -g | awk '/Mem:/{print $2}') GB, CPU: $(nproc --all)"
+          if [ "$MODE" != "build only (restart)" ] && [ "${FREE_GB:-0}" -lt "$MIN_FREE_GB" ]; then
+            echo "::error::Ruang disk bebas ${FREE_GB} GB kurang dari ${MIN_FREE_GB} GB. Build AOSP butuh disk besar; pakai self-hosted/larger runner atau ubah input min_free_gb kalau yakin cukup."
+            exit 1
+          fi
+          if [ "$MODE" = "build only (restart)" ] && [ ! -d "$ROM_DIR" ]; then
+            echo "::error::Direktori '$ROM_DIR' tidak ada. Jalankan mode 'sync + build' dulu (setara pesan 'run a full sync' di skrip asli)."
+            exit 1
+          fi
+
+      - name: "📦 Pasang dependensi build"
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y --no-install-recommends \
+            git git-lfs gnupg flex bison build-essential zip unzip curl rsync python3 \
+            zlib1g-dev libc6-dev-i386 x11proto-core-dev libx11-dev libgl1-mesa-dev \
+            libxml2-utils xsltproc fontconfig lib32z1-dev ccache bc lz4 \
+            libssl-dev libelf-dev imagemagick
+          # paket lama yang tidak ada di semua versi Ubuntu: tidak fatal kalau gagal
+          sudo apt-get install -y --no-install-recommends libncurses5 lib32ncurses-dev || true
+          sudo curl -fsSL https://storage.googleapis.com/git-repo-downloads/repo -o /usr/local/bin/repo
+          sudo chmod a+rx /usr/local/bin/repo
+          git lfs install
+          repo --version | head -n3
+
+      - name: "🔐 Konfigurasi Git (+ SSH opsional)"
+        env:
+          MANIFEST_SSH_KEY: ${{ secrets.MANIFEST_SSH_KEY }}
+        run: |
+          # Skrip asli memakai identitas pribadi yang di-hardcode; di CI cukup identitas akun yang menjalankan workflow.
+          git config --global user.name  "${{ github.actor }}"
+          git config --global user.email "${{ github.actor_id }}+${{ github.actor }}@users.noreply.github.com"
+          git config --global color.ui auto     # supaya 'repo init' tidak menunggu jawaban interaktif
+
+          # Skrip asli meng-clone manifest lewat SSH. Di CI tidak ada prompt, jadi:
+          # - kalau secret MANIFEST_SSH_KEY (private key ed25519 yang punya akses ke repo) ada -> pakai SSH
+          # - kalau tidak ada -> pakai HTTPS (cukup untuk repo publik)
+          if [ -n "${MANIFEST_SSH_KEY:-}" ]; then
+            mkdir -p ~/.ssh && chmod 700 ~/.ssh
+            printf '%s\n' "$MANIFEST_SSH_KEY" > ~/.ssh/id_ed25519
+            chmod 600 ~/.ssh/id_ed25519
+            ssh-keyscan -t ed25519,rsa github.com >> ~/.ssh/known_hosts 2>/dev/null
+            echo "MANIFEST_URL=git@github.com:${MANIFEST_REPO}.git" >> "$GITHUB_ENV"
+            echo "🔑 Memakai SSH untuk manifest"
+          else
+            echo "MANIFEST_URL=https://github.com/${MANIFEST_REPO}.git" >> "$GITHUB_ENV"
+            echo "🌐 Memakai HTTPS untuk manifest (secret MANIFEST_SSH_KEY tidak diset)"
+          fi
+
+      - name: "🔄 Init + sync source"
+        if: ${{ inputs.mode == 'sync + build' }}
+        run: |
+          set -eo pipefail
+          mkdir -p "$ROM_DIR"
+          cd "$ROM_DIR"
+
+          echo "::group::Local manifests"
+          rm -rf .repo/local_manifests      # aman: hanya clone manifest; mencegah gagal saat re-run
+          mkdir -p .repo
+          git clone "$MANIFEST_URL" -b "$MANIFEST_BRANCH" .repo/local_manifests
+          echo "::endgroup::"
+
+          echo "::group::repo init"
+          eval "$REPO_INIT" </dev/null
+          echo "::endgroup::"
+
+          echo "::group::repo sync"
+          repo sync -c --no-clone-bundle --no-tags --optimized-fetch --prune --force-sync -j"$(nproc --all)"
+          echo "::endgroup::"
+
+      - name: "🧹 Hardware cleanup + XML snippets"
+        if: ${{ inputs.mode == 'sync + build' }}
+        run: |
+          set -eo pipefail
+          cd "$ROM_DIR"
+          BOARDS="msm8953 msm8996 msm8998 sdm660 sdm845 sm8150 sm8250 sm8350 sm8450 sm8450-6.6 sm8550 sm8650 sm8750 sm8850"
+
+          if [ -d hardware/qcom-caf ]; then
+            (cd hardware/qcom-caf && rm -rf $BOARDS)
+            echo "✅ hardware/qcom-caf dibersihkan"
+          else
+            echo "::warning::hardware/qcom-caf tidak ditemukan, pembersihan dilewati"
+          fi
+
+          SNIPPET_DIR=$(ls -d .repo/manifests/snippets 2>/dev/null || ls -d .repo/mani*/sni* 2>/dev/null || true)
+          if [ -n "$SNIPPET_DIR" ] && [ -d "$SNIPPET_DIR" ]; then
+            (
+              cd "$SNIPPET_DIR"
+              for BOARD in $BOARDS; do
+                sed -i "/path=\"hardware\/qcom-caf\/$BOARD/d" *.xml 2>/dev/null || true
+              done
+            )
+            echo "✅ XML snippets diperbarui"
+          else
+            echo "::warning::Direktori snippet tidak ditemukan, edit XML dilewati"
+          fi
+
+      - name: "🔨 Build ${{ inputs.project }}"
+        run: |
+          cd "$ROM_DIR"
+          touch .build_start
+          # envsetup/lunch tidak aman dengan 'set -e/-u', jadi status keluar dicek manual.
+          set -o pipefail
+          echo "▶ $BUILD_CMD"
+          if ! eval "$BUILD_CMD"; then
+            echo "::error::Build $PROJECT gagal"
+            exit 1
+          fi
+          echo "✅ Build $PROJECT selesai"
+
+      - name: "📦 Kumpulkan hasil"
+        id: collect
+        run: |
+          cd "$ROM_DIR"
+          OUT_DIR="$RUNNER_TEMP/rom-out"
+          mkdir -p "$OUT_DIR"
+          # hanya zip yang dibuat oleh build ini (lebih baru dari penanda awal build)
+          find out/target/product -maxdepth 2 -type f -name '*.zip' -newer .build_start -print0 \
+            | xargs -0 -r -I{} cp -v {} "$OUT_DIR"/
+          (cd "$OUT_DIR" && ls -1 *.zip >/dev/null 2>&1 && sha256sum *.zip > SHA256SUMS.txt || true)
+          ls -lh "$OUT_DIR"
+          echo "dir=$OUT_DIR" >> "$GITHUB_OUTPUT"
+          {
+            echo "### 🏗️ $PROJECT"
+            echo ""
+            ls -1 "$OUT_DIR" | sed 's/^/- /'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: "📤 Upload hasil"
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ inputs.project }}-topaz-${{ github.run_number }}
+          path: ${{ steps.collect.outputs.dir }}
+          if-no-files-found: warn
+          retention-days: 7
