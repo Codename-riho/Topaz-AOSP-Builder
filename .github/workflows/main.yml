@@ -2,11 +2,10 @@ name: "🏗️ Build ROM (topaz/tapas)"
 
 # Versi workflow dari build_roms.sh (menu interaktif -> input workflow_dispatch).
 #
-# PENTING - sumber daya: build AOSP penuh butuh sekitar 300 GB+ ruang disk dan RAM besar.
-# Runner GitHub standar (ubuntu-24.04, ~14-75 GB bebas, batas 6 jam) TIDAK cukup.
-# Pakai self-hosted runner atau larger runner, lalu isi input "runner" dengan labelnya.
-# Pengecekan disk di awal akan menghentikan job lebih cepat kalau ruangnya kurang,
-# supaya tidak membuang berjam-jam.
+# Sumber daya: build vanilla butuh sekitar 80 GB ruang disk bebas (lebih kalau memakai GApps
+# atau opsi tambahan). Runner GitHub standar (ubuntu-24.04, batas 6 jam) umumnya kurang;
+# pakai self-hosted runner atau larger runner, lalu isi input "runner" dengan labelnya.
+# Pengecekan disk di awal menghentikan job lebih cepat kalau ruangnya kurang.
 
 on:
   workflow_dispatch:
@@ -43,7 +42,11 @@ on:
       min_free_gb:
         description: "Ruang disk bebas minimum (GB) di workdir; job berhenti kalau kurang"
         type: string
-        default: "40"
+        default: "80"
+      repo_depth:
+        description: "Kedalaman riwayat git untuk repo init (1 = hemat disk, tanpa riwayat; 0 = riwayat penuh seperti skrip asli)"
+        type: string
+        default: "1"
 
 concurrency:
   group: rom-${{ inputs.project }}
@@ -60,6 +63,7 @@ jobs:
       MANIFEST_REPO: ${{ inputs.manifest_repo }}
       ROM_BASE: ${{ inputs.workdir }}
       MIN_FREE_GB: ${{ inputs.min_free_gb }}
+      REPO_DEPTH: ${{ inputs.repo_depth }}
     steps:
       - name: "🧭 Tentukan project (setara set_project_env)"
         run: |
@@ -110,7 +114,7 @@ jobs:
           FREE_GB=$(df --output=avail -BG "$ROM_BASE" | tail -n1 | tr -dc '0-9')
           echo "Ruang bebas: ${FREE_GB} GB (minimum ${MIN_FREE_GB} GB), RAM: $(free -g | awk '/Mem:/{print $2}') GB, CPU: $(nproc --all)"
           if [ "$MODE" != "build only (restart)" ] && [ "${FREE_GB:-0}" -lt "$MIN_FREE_GB" ]; then
-            echo "::error::Ruang disk bebas ${FREE_GB} GB kurang dari ${MIN_FREE_GB} GB. Build AOSP butuh disk besar; pakai self-hosted/larger runner atau ubah input min_free_gb kalau yakin cukup."
+            echo "::error::Ruang disk bebas ${FREE_GB} GB kurang dari ${MIN_FREE_GB} GB. Pakai runner dengan disk lebih besar, atau turunkan input min_free_gb kalau yakin cukup."
             exit 1
           fi
           if [ "$MODE" = "build only (restart)" ] && [ ! -d "$ROM_DIR" ]; then
@@ -154,7 +158,11 @@ jobs:
             echo "🔑 Memakai SSH untuk manifest"
           else
             echo "MANIFEST_URL=https://github.com/${MANIFEST_REPO}.git" >> "$GITHUB_ENV"
-            echo "🌐 Memakai HTTPS untuk manifest (secret MANIFEST_SSH_KEY tidak diset)"
+            # Tanpa kunci SSH, remote berformat git@github.com:... (di manifest atau di config git runner)
+            # akan gagal dengan "Permission denied (publickey)". Paksa semuanya lewat HTTPS.
+            git config --global --replace-all url."https://github.com/".insteadOf "git@github.com:"
+            git config --global --add url."https://github.com/".insteadOf "ssh://git@github.com/"
+            echo "🌐 Memakai HTTPS untuk manifest dan semua remote GitHub (secret MANIFEST_SSH_KEY tidak diset)"
           fi
 
       - name: "🔄 Init + sync source"
@@ -171,7 +179,15 @@ jobs:
           echo "::endgroup::"
 
           echo "::group::repo init"
-          eval "$REPO_INIT" </dev/null
+          DEPTH_ARG=""
+          if ! [[ "${REPO_DEPTH:-0}" =~ ^[0-9]+$ ]]; then
+            echo "::error::repo_depth harus angka (0 = penuh). Nilai: '$REPO_DEPTH'"; exit 1
+          fi
+          if [ "${REPO_DEPTH:-0}" -gt 0 ]; then
+            DEPTH_ARG="--depth=$REPO_DEPTH"
+            echo "ℹ️ Riwayat git dipangkas ($DEPTH_ARG) untuk menghemat disk"
+          fi
+          eval "$REPO_INIT $DEPTH_ARG" </dev/null
           echo "::endgroup::"
 
           echo "::group::repo sync"
